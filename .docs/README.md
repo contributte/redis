@@ -15,8 +15,7 @@ composer require contributte/redis
 
 ```neon
 extensions:
-	redis: Contributte\Redis\DI\RedisExtension # For Nette 3+
-	redis: Contributte\Redis\DI\RedisExtension24 # For Nette 2.4
+	redis: Contributte\Redis\DI\RedisExtension
 ```
 
 ## Configuration
