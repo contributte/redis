@@ -19,8 +19,8 @@
   "require": {
     "ext-json": "*",
     "php": ">=8.2",
-    "nette/di": "^3.2.4",
-    "predis/predis": "^2.3.0 || ^3.0"
+    "nette/di": "^3.2.9",
+    "predis/predis": "^3.8.0"
   },
   "suggest": {
     "ext-igbinary": "For Igbinary serialization",
@@ -34,6 +34,9 @@
     "contributte/tester": "~0.4.0",
     "mockery/mockery": "^1.5.1",
     "tracy/tracy": "^2.10.9"
+  },
+  "conflict": {
+    "psr/http-message": "<1.1"
   },
   "autoload": {
     "psr-4": {
