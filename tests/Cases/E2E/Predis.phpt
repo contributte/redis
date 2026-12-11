@@ -8,10 +8,10 @@ use Contributte\Tester\Toolkit;
 use Nette\Caching\Cache;
 use Predis\Client;
 use Predis\Connection\ConnectionException;
-use Throwable;
 use stdClass;
 use Tester\Assert;
 use Tester\Environment;
+use Throwable;
 
 require_once __DIR__ . '/../../bootstrap.php';
 
@@ -106,13 +106,16 @@ Toolkit::test(function () use ($cache): void {
 
 // Expiration
 Toolkit::test(function () use ($cache, $client, $generateJournalKey): void {
+	// Cache may hash the key (nette/caching 3.3+), so ask it for the key it passes to the storage
+	$entryKey = str_replace("\x00", ':', (fn (string $key): string => $this->generateKey($key))->call($cache, 'foo'));
+
 	$cache->save('foo', 'bar', [Cache::EXPIRATION => 1, Cache::TAGS => ['tag']]);
 	Assert::same('bar', $cache->load('foo'));
-	Assert::same(1, $client->exists($generateJournalKey('foo', RedisJournal::SUFFIX_TAGS, true)));
+	Assert::same(1, $client->exists($generateJournalKey($entryKey, RedisJournal::SUFFIX_TAGS, true)));
 	Assert::same(1, $client->exists($generateJournalKey('tag', RedisJournal::SUFFIX_KEYS, false)));
 	sleep(2);
 	Assert::equal(null, $cache->load('foo'));
-	Assert::same(0, $client->exists($generateJournalKey('foo', RedisJournal::SUFFIX_TAGS, true)));
+	Assert::same(0, $client->exists($generateJournalKey($entryKey, RedisJournal::SUFFIX_TAGS, true)));
 	Assert::same(0, $client->exists($generateJournalKey('tag', RedisJournal::SUFFIX_KEYS, false)));
 });
 
@@ -171,4 +174,26 @@ Toolkit::test(function () use ($storage, $client, $generateJournalKey): void {
 	$storage->clean([Cache::PRIORITY => 1]);
 	Assert::same(0, $client->exists($generateJournalKey('foo', RedisJournal::SUFFIX_TAGS, true)));
 	Assert::same(0, $client->exists($generateJournalKey('tag', RedisJournal::SUFFIX_KEYS, false)));
+});
+
+// Dependencies: items, callbacks, sliding expiration
+Toolkit::test(function () use ($cache): void {
+	$cache->save('parent', 'p');
+	$cache->save('child', 'c', [Cache::Items => ['parent']]);
+	Assert::same('c', $cache->load('child'));
+	$cache->save('parent', 'p2');
+	Assert::null($cache->load('child'));
+
+	$cache->save('valid', 'v', [Cache::Callbacks => [['is_string', 'x']]]);
+	Assert::same('v', $cache->load('valid'));
+	$cache->save('invalid', 'i', [Cache::Callbacks => [['is_int', 'x']]]);
+	Assert::null($cache->load('invalid'));
+
+	$cache->save('sliding', 's', [Cache::Expire => 2, Cache::Sliding => true]);
+	sleep(1);
+	Assert::same('s', $cache->load('sliding'));
+	sleep(1);
+	Assert::same('s', $cache->load('sliding'));
+	sleep(3);
+	Assert::null($cache->load('sliding'));
 });

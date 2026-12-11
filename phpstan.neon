@@ -1,6 +1,5 @@
 includes:
 	- vendor/contributte/phpstan/phpstan.neon
-	- phpstan-baseline.neon
 
 parameters:
 	level: 9
@@ -15,6 +14,3 @@ parameters:
 	paths:
 		- src
 		- .docs
-
-	excludePaths:
-		- src/DI/RedisExtension24.php
