@@ -8,6 +8,7 @@ use Mockery;
 use Predis\Client;
 use Predis\Command\Command;
 use Predis\Connection\ConnectionInterface;
+use Predis\Connection\Parameters;
 use Tester\Assert;
 
 require_once __DIR__ . '/../../bootstrap.php';
@@ -17,7 +18,7 @@ Toolkit::test(function (): void {
 
 	$conn = Mockery::mock(ConnectionInterface::class);
 	$conn->shouldReceive('getParameters')
-		->andReturn((object) ['database' => 0, 'protocol' => 2]);
+		->andReturn(new Parameters(['database' => 0, 'protocol' => 2]));
 	$conn->shouldReceive('executeCommand')
 		->andReturnUsing(function (Command $command) use ($storage) {
 			switch ($command->getId()) {
