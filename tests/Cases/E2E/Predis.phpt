@@ -175,3 +175,25 @@ Toolkit::test(function () use ($storage, $client, $generateJournalKey): void {
 	Assert::same(0, $client->exists($generateJournalKey('foo', RedisJournal::SUFFIX_TAGS, true)));
 	Assert::same(0, $client->exists($generateJournalKey('tag', RedisJournal::SUFFIX_KEYS, false)));
 });
+
+// Dependencies: items, callbacks, sliding expiration
+Toolkit::test(function () use ($cache): void {
+	$cache->save('parent', 'p');
+	$cache->save('child', 'c', [Cache::Items => ['parent']]);
+	Assert::same('c', $cache->load('child'));
+	$cache->save('parent', 'p2');
+	Assert::null($cache->load('child'));
+
+	$cache->save('valid', 'v', [Cache::Callbacks => [['is_string', 'x']]]);
+	Assert::same('v', $cache->load('valid'));
+	$cache->save('invalid', 'i', [Cache::Callbacks => [['is_int', 'x']]]);
+	Assert::null($cache->load('invalid'));
+
+	$cache->save('sliding', 's', [Cache::Expire => 2, Cache::Sliding => true]);
+	sleep(1);
+	Assert::same('s', $cache->load('sliding'));
+	sleep(1);
+	Assert::same('s', $cache->load('sliding'));
+	sleep(3);
+	Assert::null($cache->load('sliding'));
+});
