@@ -7,13 +7,14 @@ use Contributte\Redis\Serializer\Serializer;
 use Nette\Caching\Cache;
 use Nette\Caching\Storage;
 use Nette\Caching\Storages\Journal;
+use Nette\InvalidArgumentException;
 use Nette\InvalidStateException;
 use Predis\ClientInterface;
 use Predis\PredisException;
-use Predis\Response\Status;
 
 /**
  * @see based on original https://github.com/Kdyby/Redis
+ * @phpstan-type Stored array{0: array<string, mixed>, 1: string}
  */
 final class RedisStorage implements Storage
 {
@@ -69,7 +70,7 @@ final class RedisStorage implements Storage
 	{
 		$stored = $this->doRead($key);
 
-		if ($stored === null || !$this->verify($stored[0])) {
+		if ($stored === null || !$this->verify($key, $stored[0])) {
 			return null;
 		}
 
@@ -91,15 +92,15 @@ final class RedisStorage implements Storage
 	/**
 	 * Read multiple entries from cache (using mget)
 	 *
-	 * @param mixed[] $keys
-	 * @return mixed[]
+	 * @param string[] $keys
+	 * @return array<string, mixed>
 	 */
 	public function multiRead(array $keys): array
 	{
 		$values = [];
 		foreach ($this->doMultiRead($keys) as $key => $stored) {
 			$values[$key] = null;
-			if ($stored !== null && $this->verify($stored[0])) {
+			if ($stored !== null && $this->verify($key, $stored[0])) {
 				$values[$key] = $this->getUnserializedValue($stored);
 			}
 		}
@@ -123,21 +124,30 @@ final class RedisStorage implements Storage
 			self::META_TIME => microtime(),
 		];
 
-		if (isset($dependencies[Cache::Expire])) {
+		$expire = $dependencies[Cache::Expire] ?? null;
+		$expire = is_numeric($expire) ? (int) $expire : null;
+
+		if ($expire !== null) {
 			if (!isset($dependencies[Cache::Sliding])) {
-				$meta[self::META_EXPIRE] = $dependencies[Cache::Expire] + time(); // absolute time
+				$meta[self::META_EXPIRE] = $expire + time(); // absolute time
 
 			} else {
-				$meta[self::META_DELTA] = (int) $dependencies[Cache::Expire]; // sliding time
+				$meta[self::META_DELTA] = $expire; // sliding time
 			}
 		}
 
 		if (isset($dependencies[Cache::Items])) {
+			$items = [];
 			foreach ((array) $dependencies[Cache::Items] as $itemName) {
-				$m = $this->readMeta($itemName);
-				$meta[self::META_ITEMS][$itemName] = $m[self::META_TIME] ?? null; // may be null
-				unset($m);
+				if (!is_string($itemName) && !is_int($itemName)) {
+					throw new InvalidArgumentException('Cache item dependency must be a key.');
+				}
+
+				$m = $this->readMeta((string) $itemName);
+				$items[$itemName] = $m[self::META_TIME] ?? null; // may be null
 			}
+
+			$meta[self::META_ITEMS] = $items;
 		}
 
 		if (isset($dependencies[Cache::Callbacks])) {
@@ -158,8 +168,8 @@ final class RedisStorage implements Storage
 		$store = json_encode($meta) . self::NS_SEPARATOR . $data;
 
 		try {
-			if (isset($dependencies[Cache::Expire])) {
-				$this->client->setex($cacheKey, (int) $dependencies[Cache::Expire], $store);
+			if ($expire !== null) {
+				$this->client->setex($cacheKey, $expire, $store);
 
 			} else {
 				$this->client->set($cacheKey, $store);
@@ -206,7 +216,7 @@ final class RedisStorage implements Storage
 	}
 
 	/**
-	 * @return mixed[]|null
+	 * @return array<string, mixed>|null
 	 */
 	protected function readMeta(string $key): ?array
 	{
@@ -220,13 +230,35 @@ final class RedisStorage implements Storage
 	}
 
 	/**
-	 * @return mixed[]
+	 * @return Stored
 	 */
 	private static function processStoredValue(string $key, string $storedValue): array
 	{
-		[$meta, $data] = explode(self::NS_SEPARATOR, $storedValue, 2) + [null, null];
+		$parts = explode(self::NS_SEPARATOR, $storedValue, 2);
+		$meta = json_decode($parts[0], true);
 
-		return [[self::KEY => $key] + json_decode($meta, true), $data];
+		return [[self::KEY => $key] + (is_array($meta) ? $meta : []), $parts[1] ?? ''];
+	}
+
+	/**
+	 * Same as Cache::checkCallbacks(), for callbacks decoded from stored meta.
+	 *
+	 * @param mixed[] $callbacks
+	 */
+	private static function checkCallbacks(array $callbacks): bool
+	{
+		foreach ($callbacks as $callback) {
+			if (!is_array($callback)) {
+				return false;
+			}
+
+			$function = array_shift($callback);
+			if (!is_callable($function) || !(bool) $function(...$callback)) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	private function formatEntryKey(string $key): string
@@ -237,27 +269,32 @@ final class RedisStorage implements Storage
 	/**
 	 * Verifies dependencies.
 	 *
-	 * @param mixed[] $meta
+	 * @param array<string, mixed> $meta
 	 */
-	private function verify(array $meta): bool
+	private function verify(string $key, array $meta): bool
 	{
 		do {
-			if (isset($meta[self::META_DELTA]) && $meta[self::META_DELTA] !== '') {
-				$this->client->expire($this->formatEntryKey($meta[self::KEY]), (int) $meta[self::META_DELTA]);
+			$delta = $meta[self::META_DELTA] ?? null;
+			$expire = $meta[self::META_EXPIRE] ?? null;
 
-			} elseif (isset($meta[self::META_EXPIRE]) && $meta[self::META_EXPIRE] < time()) {
+			if (is_numeric($delta)) {
+				$this->client->expire($this->formatEntryKey($key), (int) $delta);
+
+			} elseif (is_numeric($expire) && $expire < time()) {
 				break;
 			}
 
-			if (!empty($meta[self::META_CALLBACKS]) && !Cache::checkCallbacks($meta[self::META_CALLBACKS])) {
+			$callbacks = $meta[self::META_CALLBACKS] ?? null;
+			if (is_array($callbacks) && !self::checkCallbacks($callbacks)) {
 				break;
 			}
 
-			if (!empty($meta[self::META_ITEMS])) {
-				foreach ($meta[self::META_ITEMS] as $itemKey => $time) {
-					$m = $this->readMeta($itemKey);
+			$items = $meta[self::META_ITEMS] ?? null;
+			if (is_array($items)) {
+				foreach ($items as $itemKey => $time) {
+					$m = $this->readMeta((string) $itemKey);
 					$metaTime = $m[self::META_TIME] ?? null;
-					if ($metaTime !== $time || ($m && !$this->verify($m))) {
+					if ($metaTime !== $time || ($m !== null && !$this->verify((string) $itemKey, $m))) {
 						break 2;
 					}
 				}
@@ -266,13 +303,13 @@ final class RedisStorage implements Storage
 			return true;
 		} while (false);
 
-		$this->remove($meta[self::KEY]); // meta[handle] & meta[file] was added by readMetaAndLock()
+		$this->remove($key);
 
 		return false;
 	}
 
 	/**
-	 * @param mixed[] $stored
+	 * @param Stored $stored
 	 */
 	private function getUnserializedValue(array $stored): mixed
 	{
@@ -280,16 +317,14 @@ final class RedisStorage implements Storage
 	}
 
 	/**
-	 * @return mixed[]|null
+	 * @return Stored|null
 	 */
 	private function doRead(string $key): ?array
 	{
 		$stored = $this->client->get($this->formatEntryKey($key));
-		if ($stored instanceof Status && $stored->getPayload() === 'QUEUED') {
-			return null;
-		}
 
-		if (!$stored) {
+		// a queued Status inside a transaction is not a string either
+		if (!is_string($stored) || $stored === '') {
 			return null;
 		}
 
@@ -297,17 +332,18 @@ final class RedisStorage implements Storage
 	}
 
 	/**
-	 * @param mixed[] $keys
-	 * @return mixed[]
+	 * @param string[] $keys
+	 * @return array<string, Stored|null>
 	 */
 	private function doMultiRead(array $keys): array
 	{
+		$keys = array_values($keys);
 		$formattedKeys = array_map([$this, 'formatEntryKey'], $keys);
 
 		$result = [];
 		foreach ($this->client->mget($formattedKeys) as $index => $stored) {
-			$key = $keys[(int) $index];
-			$result[$key] = $stored ? self::processStoredValue($key, $stored) : null;
+			$key = $keys[$index];
+			$result[$key] = is_string($stored) && $stored !== '' ? self::processStoredValue($key, $stored) : null;
 		}
 
 		return $result;

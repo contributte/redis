@@ -28,7 +28,7 @@ final class RedisJournal implements Journal
 	/**
 	 * Writes entry information into the journal.
 	 *
-	 * @param array{tags?: string[], priority?: int, expire?: int} $dependencies
+	 * @param array<string, mixed> $dependencies
 	 */
 	public function write(string $key, array $dependencies): void
 	{
@@ -39,7 +39,7 @@ final class RedisJournal implements Journal
 		$usedKeys = [];
 
 		// add entry to each tag & tag to entry
-		$tags = !isset($dependencies[Cache::Tags]) ? [] : (array) $dependencies[Cache::Tags];
+		$tags = self::toStrings($dependencies[Cache::Tags] ?? []);
 		foreach (array_unique($tags) as $tag) {
 			$usedKeys[] = $keySuffixKeys = $this->formatKey($tag, self::SUFFIX_KEYS);
 			$usedKeys[] = $keySuffixTags = $this->formatKey($key, self::SUFFIX_TAGS);
@@ -48,15 +48,17 @@ final class RedisJournal implements Journal
 			$this->client->sadd($keySuffixTags, [$tag]);
 		}
 
-		if (isset($dependencies[Cache::Priority])) {
+		$priority = $dependencies[Cache::Priority] ?? null;
+		if (is_numeric($priority)) {
 			$usedKeys[] = $keyPriority = $this->formatKey(self::KEY_PRIORITY);
 
-			$this->client->zadd($keyPriority, [$key => (int) $dependencies[Cache::Priority]]);
+			$this->client->zadd($keyPriority, [$key => (int) $priority]);
 		}
 
-		if (isset($dependencies[Cache::Expire])) {
+		$expire = $dependencies[Cache::Expire] ?? null;
+		if (is_numeric($expire)) {
 			foreach ($usedKeys as $usedKey) {
-				$this->client->expire($usedKey, (int) $dependencies[Cache::Expire]);
+				$this->client->expire($usedKey, (int) $expire);
 			}
 		}
 
@@ -66,21 +68,21 @@ final class RedisJournal implements Journal
 	/**
 	 * Deletes all keys from associated tags and all priorities
 	 *
-	 * @param mixed[]|string $keys
+	 * @param string[]|string $keys
 	 */
 	public function cleanEntry(array|string $keys): void
 	{
 		foreach (is_array($keys) ? $keys : [$keys] as $key) {
-			$entries = $this->entryTags((string) $key);
+			$entries = $this->entryTags($key);
 
 			$this->client->multi();
 			foreach ($entries as $tag) {
-				$this->client->srem($this->formatKey((string) $tag, self::SUFFIX_KEYS), (string) $key);
+				$this->client->srem($this->formatKey($tag, self::SUFFIX_KEYS), $key);
 			}
 
 			// drop tags of entry and priority, in case there are some
-			$this->client->del($this->formatKey((string) $key, self::SUFFIX_TAGS));
-			$this->client->zrem($this->formatKey(self::KEY_PRIORITY), (string) $key);
+			$this->client->del($this->formatKey($key, self::SUFFIX_TAGS));
+			$this->client->zrem($this->formatKey(self::KEY_PRIORITY), $key);
 
 			$this->client->exec();
 		}
@@ -89,8 +91,8 @@ final class RedisJournal implements Journal
 	/**
 	 * Cleans entries from journal.
 	 *
-	 * @param mixed[] $conditions
-	 * @return mixed[] of removed items or NULL when performing a full cleanup
+	 * @param array<string, mixed> $conditions
+	 * @return list<string>|null of removed items or NULL when performing a full cleanup
 	 */
 	public function clean(array $conditions): ?array
 	{
@@ -106,50 +108,60 @@ final class RedisJournal implements Journal
 
 		$entries = [];
 		if (isset($conditions[Cache::Tags])) {
-			foreach ((array) $conditions[Cache::Tags] as $tag) {
-				$this->cleanEntry($found = $this->tagEntries((string) $tag));
-				$entries[] = $found;
+			foreach (self::toStrings($conditions[Cache::Tags]) as $tag) {
+				$found = $this->tagEntries($tag);
+				$this->cleanEntry($found);
+				$entries = array_merge($entries, $found);
 			}
-
-			$entries = array_merge(...$entries);
 		}
 
-		if (isset($conditions[Cache::Priority])) {
-			$this->cleanEntry($found = $this->priorityEntries($conditions[Cache::Priority]));
+		$priority = $conditions[Cache::Priority] ?? null;
+		if (is_numeric($priority)) {
+			$found = $this->priorityEntries((int) $priority);
+			$this->cleanEntry($found);
 			$entries = array_merge($entries, $found);
 		}
 
-		return array_unique($entries);
+		return array_values(array_unique($entries));
 	}
 
 	/**
-	 * @return mixed[]
+	 * @return list<string>
+	 */
+	private static function toStrings(mixed $values): array
+	{
+		$result = [];
+		foreach ((array) $values as $value) {
+			if (is_scalar($value)) {
+				$result[] = (string) $value;
+			}
+		}
+
+		return $result;
+	}
+
+	/**
+	 * @return list<string>
 	 */
 	private function priorityEntries(int $priority): array
 	{
-		$result = $this->client->zrangebyscore($this->formatKey(self::KEY_PRIORITY), 0, $priority);
-
-		return $result !== null ? (array) $result : [];
+		return self::toStrings($this->client->zrangebyscore($this->formatKey(self::KEY_PRIORITY), 0, $priority));
 	}
 
 	/**
-	 * @return mixed[]
+	 * @return list<string>
 	 */
 	private function entryTags(string $key): array
 	{
-		$result = $this->client->smembers($this->formatKey($key, self::SUFFIX_TAGS));
-
-		return $result !== null ? (array) $result : [];
+		return self::toStrings($this->client->smembers($this->formatKey($key, self::SUFFIX_TAGS)));
 	}
 
 	/**
-	 * @return mixed[]
+	 * @return list<string>
 	 */
 	private function tagEntries(string $tag): array
 	{
-		$result = $this->client->smembers($this->formatKey($tag, self::SUFFIX_KEYS));
-
-		return $result !== null ? (array) $result : [];
+		return self::toStrings($this->client->smembers($this->formatKey($tag, self::SUFFIX_KEYS)));
 	}
 
 	private function formatKey(string $key, ?string $suffix = null): string
